@@ -12,6 +12,10 @@ class LinuxAutomation(AutomationEngine):
     Automation engine for Linux using Agent Architecture.
     Automatically detects and supports both X11 and Wayland sessions.
     """
+
+    # The AT-SPI role names find_window treats as top-level windows (the roles LinuxApplication.get_windows uses).
+    WINDOW_ROLE_NAMES = ('frame', 'dialog', 'file chooser')
+
     def __init__(self):
         self._access_agent: AccessibilityAgent = None
         self._wm_agent: WindowManagerAgent = None
@@ -112,21 +116,38 @@ class LinuxAutomation(AutomationEngine):
         # Use existing agent methods if possible, or iterate
         # PyAtspiAgent doesn't have global find_window exposed, let's implement a search here using it
         
-        # Iterate apps
+        # Iterate apps.  Applications and windows can vanish while the desktop is walked (AT-SPI then raises for the
+        # defunct node), so a failure skips that one application or window and the search continues.
+        application_count = 0
         try:
             desktop = self._access_agent.get_root()
-            for i in range(desktop.childCount):
-                app = desktop.getChildAtIndex(i)
-                # Iterate windows in app
-                for j in range(app.childCount):
-                    win = app.getChildAtIndex(j)
-                    if win.getRoleName() == 'frame' and name_pattern in win.name:
-                        found_node = win
-                        break
-                if found_node: break
+            application_count = desktop.childCount
         except Exception as e:
             print(f"Error searching AT-SPI: {e}")
             
+        for i in range(application_count):
+            try:
+                app = desktop.getChildAtIndex(i)
+                window_count = app.childCount
+            except Exception as e:
+                print(f"Skipping AT-SPI application {i}: {e}")
+                continue
+
+            # Iterate windows in app
+            for j in range(window_count):
+                try:
+                    win = app.getChildAtIndex(j)
+                    role_name = win.getRoleName()
+                    win_name = win.name or ""
+                except Exception as e:
+                    print(f"Skipping AT-SPI window {j} of application {i}: {e}")
+                    continue
+
+                if role_name in self.WINDOW_ROLE_NAMES and name_pattern in win_name:
+                    found_node = win
+                    break
+            if found_node: break
+
         if not found_node:
             print(f"Window '{name_pattern}' not found in Accessibility Tree.")
             return None

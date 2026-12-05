@@ -12,8 +12,19 @@ class BrokerClient:
     TOKEN_FILE = "automation-broker.token"
     SOCK_FILE = "automation-broker.sock"
 
-    def __init__(self):
-        self._runtime_dir = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"))
+    # Seconds a broker call waits to connect, send and receive before it fails.
+    DEFAULT_TIMEOUT = 5.0
+
+    def __init__(self, timeout: float = DEFAULT_TIMEOUT):
+        """
+            :param timeout: Seconds a broker call waits to connect, send and receive before it fails.
+        """
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime_dir:
+            # The session runtime directory of the current user (systemd's /run/user/<uid>).
+            runtime_dir = "/run/user/{}".format(os.getuid())
+        self._runtime_dir = pathlib.Path(runtime_dir)
+        self._timeout = timeout
         self._sock_path = self._runtime_dir / self.SOCK_FILE
         self._token_path = self._runtime_dir / self.TOKEN_FILE
         self._token = self._read_token()
@@ -49,23 +60,24 @@ class BrokerClient:
         payload["params"]["token"] = self._token
         
         try:
-            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            client.connect(str(self._sock_path))
+            # The context manager closes the socket on every path; the timeout keeps a broker that accepts but
+            # never answers from blocking the caller forever (socket.timeout is reported as a RuntimeError below).
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(self._timeout)
+                client.connect(str(self._sock_path))
             
-            msg = json.dumps(payload) + "\n"
-            client.sendall(msg.encode('utf-8'))
+                msg = json.dumps(payload) + "\n"
+                client.sendall(msg.encode('utf-8'))
             
-            # Read response (simple line-based for now as per server implementation)
-            response_data = b""
-            while True:
-                chunk = client.recv(4096)
-                if not chunk:
-                    break
-                response_data += chunk
-                if b"\n" in chunk: # rudimentary framing check
-                     break
-            
-            client.close()
+                # Read response (simple line-based for now as per server implementation)
+                response_data = b""
+                while True:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    response_data += chunk
+                    if b"\n" in chunk: # rudimentary framing check
+                         break
             
             resp = json.loads(response_data.decode('utf-8'))
             if "error" in resp and resp["error"] is not None:

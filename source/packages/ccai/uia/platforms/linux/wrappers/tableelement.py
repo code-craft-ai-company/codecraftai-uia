@@ -1,7 +1,8 @@
 from typing import Any, Optional, List
 from ccai.uia.platforms.base import UITable, UICell, UIElement
 from ccai.uia.platforms.linux.wrappers.uiaelement import LinuxElement
-from ccai.uia.platforms.linux.agents.linuxbaseagents import AccessibilityAgent, WindowManagerAgent
+from ccai.uia.platforms.linux.agents.linuxbaseagents import AccessibilityAgent, WindowManagerAgent, escape_send_keys
+from ccai.uia.exceptions import InteractionError
 
 
 class CellElement(LinuxElement, UICell):
@@ -39,15 +40,26 @@ class CellElement(LinuxElement, UICell):
         return self.name if self.name else ""
 
     def set_text(self, text: str) -> None:
+        """
+            Selects the cell and types ``text`` literally, followed by Enter.  Formula characters such as '+',
+            '^' and '%' are typed as themselves, not read as modifiers.
+
+            :param text: The cell content to type.
+        """
         # For spreadsheet cells, we usually need to type the value
         self.click()
         import time
         time.sleep(0.1)
-        self.type_keys(text + "\n")
+        self.type_keys(escape_send_keys(text + "\n"))
+        return
   
     def clear(self) -> None:
-        # Todo: Implement clear (maybe delete key?)
-        pass
+        """
+            Selects the cell and presses Delete to clear its content.
+        """
+        self.click()
+        self.type_keys("{DELETE}")
+        return
 
     @property
     def is_editable(self) -> bool:
@@ -106,8 +118,9 @@ class TableElement(LinuxElement, UITable):
                 cell = table.getAccessibleAt(row, column)
                 if cell:
                     return CellElement(cell, self.access_agent, self.wm_agent, row, column, parent=self)
-        except Exception as e:
-            print(f"Error getting table cell ({row},{column}): {e}")
+        except Exception:
+            # Tables without the AT-SPI Table interface, or a cell outside the table, have no cell to return.
+            pass
         return None
     
     def get_range(self, start_row: int, start_column: int, end_row: int, end_column: int) -> List[CellElement]:
@@ -121,8 +134,16 @@ class TableElement(LinuxElement, UITable):
         return cells
 
     def select_cell(self, row: int, column: int) -> None:
-        """Selects a cell in a table at the given row and column."""
-        self.select_from_table(row, column)
+        """
+            Selects a cell in a table at the given row and column.
+
+            :raises: InteractionError when neither the Selection interface nor a click on the cell selected it.
+        """
+        if not self.select_from_table(row, column):
+            errmsg = ("Unable to select cell ({}, {}) in table {!r}: neither the AT-SPI Selection interface nor a "
+                      "click on the cell succeeded.").format(row, column, self.name)
+            raise InteractionError(errmsg)
+        return
     
     def __repr__(self) -> str:
         return f"TableElement<{self.name}>"
@@ -132,9 +153,13 @@ class TableElement(LinuxElement, UITable):
         try:
             selection = self._native_obj.querySelection()
             if selection:
-                # Clear all selected children
-                for i in range(selection.nSelectedChildren):
-                    selection.deselectChild(i)
+                # clearSelection() deselects everything.  When it reports failure, deselect one selected child at a
+                # time: deselectSelectedChild takes an index into the selection, while deselectChild would take an
+                # index into all children.
+                if not selection.clearSelection():
+                    for _ in range(selection.nSelectedChildren):
+                        if not selection.deselectSelectedChild(0):
+                            break
         except Exception:
             # Clearing is best-effort ahead of a new selection; tables without the AT-SPI Selection
             # interface have no selection to clear.

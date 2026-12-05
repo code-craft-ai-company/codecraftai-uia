@@ -14,9 +14,16 @@ from ccai import testbase
 
 from ccai.uia.exceptions import InteractionError, PlatformNotSupportedError
 from ccai.uia.platforms.linux.wrappers.uiaelement import LinuxElement
+from ccai.uia.platforms.linux.wrappers.uiawindow import LinuxWindow
 
 from ccai.testshared.fakes.uia.fakeelements import FakeAccessibilityAgent, FakeNativeNode, FakeWindowManagerAgent
 from ccai.testshared.fakes.uia.fakepyatspi import FakeAccessible, FakeValueInterface, create_pyatspi_agent
+from ccai.testshared.fakes.uia.fakexlib import FakeXlibEnvironment
+
+
+# An element that already holds the keyboard focus; type_keys() refuses to type into an element that neither
+# takes the focus nor has it.
+FOCUSED_STATES = ["visible", "enabled", "focused"]
 
 
 def _build_window() -> FakeNativeNode:
@@ -106,7 +113,7 @@ def test_type_keys_delegates_to_the_window_manager_agent():
     """
     access = FakeAccessibilityAgent()
     wm = FakeWindowManagerAgent()
-    element = LinuxElement(FakeNativeNode("x", "text"), access, wm)
+    element = LinuxElement(FakeNativeNode("x", "text", states=FOCUSED_STATES), access, wm)
 
     element.type_keys("12*3=")
 
@@ -122,7 +129,7 @@ def test_type_keys_wraps_agent_failures():
     """
     access = FakeAccessibilityAgent()
     wm = FakeWindowManagerAgent(failure=RuntimeError("no keyboard"))
-    element = LinuxElement(FakeNativeNode("x", "text"), access, wm)
+    element = LinuxElement(FakeNativeNode("x", "text", states=FOCUSED_STATES), access, wm)
 
     raised = None
     try:
@@ -308,5 +315,188 @@ def test_set_value_raises_when_the_assignment_fails():
 
     testbase.assert_true(raised is not None, "InteractionError raised")
     testbase.assert_true(raised.__cause__ is failure, "original error chained")
+
+    return
+
+
+class _FocusComponent:
+    """
+        The AT-SPI Component interface reduced to ``grabFocus``.
+    """
+
+    def __init__(self, result: bool):
+        self.result = result
+        return
+
+    def grabFocus(self) -> bool:  # noqa: N802 - mirrors AT-SPI
+        return self.result
+
+
+class _FocusableNode(FakeNativeNode):
+    """
+        A native node whose Component interface answers ``grabFocus`` with ``focus_result``.
+    """
+
+    def __init__(self, name: str, role_name: str, focus_result: bool = True, **kwargs):
+        super().__init__(name, role_name, **kwargs)
+        self.focus_result = focus_result
+        return
+
+    def queryComponent(self) -> _FocusComponent:  # noqa: N802 - mirrors AT-SPI
+        rtnval = _FocusComponent(self.focus_result)
+        return rtnval
+
+
+def test_type_keys_refuses_to_type_when_focus_fails():
+    """
+        When the element neither takes the focus nor has it, ``type_keys`` raises
+        ``InteractionError`` and sends nothing, so keys never land in another
+        window (MYT-531).
+    """
+    wm = FakeWindowManagerAgent()
+    access = FakeAccessibilityAgent()
+    element = LinuxElement(_FocusableNode("field", "text", focus_result=False), access, wm)
+
+    raised = None
+    try:
+        element.type_keys("secret")
+    except InteractionError as xcpt:
+        raised = xcpt
+
+    testbase.assert_true(raised is not None, "InteractionError raised")
+    testbase.assert_equal(wm.sent, [])
+
+    return
+
+
+def test_type_keys_types_when_the_element_takes_the_focus():
+    """
+        An element whose ``grabFocus`` succeeds is typed into.
+    """
+    wm = FakeWindowManagerAgent()
+    access = FakeAccessibilityAgent()
+    element = LinuxElement(_FocusableNode("field", "text", focus_result=True), access, wm)
+
+    element.type_keys("abc")
+
+    testbase.assert_equal(wm.sent, [(None, "abc")])
+
+    return
+
+
+def test_type_keys_without_required_focus_types_into_the_focused_widget():
+    """
+        ``require_focus=False`` sends the keys to whatever has the focus even when
+        the element cannot take it.
+    """
+    wm = FakeWindowManagerAgent()
+    access = FakeAccessibilityAgent()
+    element = LinuxElement(_FocusableNode("canvas", "panel", focus_result=False), access, wm)
+
+    element.type_keys("abc", require_focus=False)
+
+    testbase.assert_equal(wm.sent, [(None, "abc")])
+
+    return
+
+
+def test_set_text_escapes_send_keys_metacharacters():
+    """
+        ``set_text`` hands the window-manager agent an escaped string, so '+', '^',
+        '%' and '{' are typed rather than read as modifiers or tokens (MYT-140).
+    """
+    wm = FakeWindowManagerAgent()
+    access = FakeAccessibilityAgent()
+    element = LinuxElement(FakeNativeNode("cell", "text", states=FOCUSED_STATES), access, wm)
+
+    element.set_text("=A1+B1 50% a^b {x}")
+
+    testbase.assert_equal(wm.sent, [(None, "=A1{+}B1 50{%} a{^}b {{}x}")])
+
+    return
+
+
+def test_set_text_types_formula_characters_literally_through_x11():
+    """
+        Through the real X11 agent, ``set_text`` presses exactly the keys of the
+        text and never Control or Alt (MYT-140).
+    """
+    text = "=A1+B1 50% a^b {x}"
+    with FakeXlibEnvironment(environ={"DISPLAY": ":99", "XDG_SESSION_TYPE": "x11"}) as env:
+        agent = env.create_agent()
+        access = FakeAccessibilityAgent()
+        element = LinuxElement(_FocusableNode("cell", "text"), access, agent)
+
+        element.set_text(text)
+
+        pressed = [detail for kind, detail in env.xtest.key_events() if kind == "KeyPress"]
+        testbase.assert_false(env.keycode_of("Control_L") in pressed, "Control was never pressed")
+        testbase.assert_false(env.keycode_of("Alt_L") in pressed, "Alt was never pressed")
+        shift = env.keycode_of("Shift_L")
+        typed = [keycode for keycode in pressed if keycode != shift]
+        expected = [env.keycode_of(char if char != " " else "space") for char in text]
+        testbase.assert_equal(typed, expected)
+
+    return
+
+
+def _offset_window_tree() -> tuple:
+    """
+        A window whose compositor position (100, 200) differs from its AT-SPI
+        origin (0, 0), as under GNOME Wayland.
+    """
+    window_node = FakeNativeNode("Doc - App", "frame", coordinates=(0, 0, 800, 600))
+    access = FakeAccessibilityAgent(window_node)
+    wm = FakeWindowManagerAgent()
+    window = LinuxWindow(window_node, access, wm, native_window={"rect_logical": {"x": 100, "y": 200}})
+    rtnval = (window_node, access, wm, window)
+    return rtnval
+
+
+def test_click_fallback_uses_the_offset_corrected_bounds():
+    """
+        The coordinate fallback clicks the centre of the element's corrected
+        bounds, not of its raw window-relative AT-SPI rectangle (MYT-530).
+    """
+    window_node, access, wm, window = _offset_window_tree()
+    window_node.add_child("OK", "push button", coordinates=(300, 40, 50, 30))
+    access.action_result = False
+    button = window.find_element(name="OK", recursive=False)
+
+    button.click()
+
+    testbase.assert_equal(button.bounds, (400, 240, 50, 30))
+    testbase.assert_equal(wm.clicks, [(425, 255)])
+
+    return
+
+
+def test_nested_element_keeps_its_window_offset():
+    """
+        An element found below an intermediate wrapper keeps its parent chain after
+        a collection, so its bounds still carry the window offset (MYT-532).
+    """
+    window_node, access, wm, window = _offset_window_tree()
+    panel = window_node.add_child("", "panel", coordinates=(5, 5, 400, 300))
+    panel.add_child("OK", "push button", coordinates=(10, 20, 50, 30))
+
+    found = window.find_element(name="OK")
+    gc.collect()
+
+    testbase.assert_true(found.parent is not None, "the intermediate panel wrapper is still reachable")
+    testbase.assert_equal(found.bounds, (110, 220, 50, 30))
+
+    return
+
+
+def test_find_element_star_pattern_matches_a_substring():
+    """
+        ``*text*`` matches names containing *text*, like ``~text`` (MYT-830).
+    """
+    access = FakeAccessibilityAgent()
+    window = LinuxElement(_build_window(), access, None)
+
+    testbase.assert_equal(window.find_element(name="*alcul*").name, "Calculate")
+    testbase.assert_true(window.find_element(name="*zzz*") is None, "no match")
 
     return

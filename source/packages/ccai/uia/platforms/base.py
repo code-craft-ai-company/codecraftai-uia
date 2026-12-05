@@ -575,6 +575,11 @@ class UIApplication(ScreenElement):
         Abstract base class for applications.
     """
 
+    # Declared on the class as well as set in __init__: platform wrappers such as LinuxApplication and
+    # MacApplication inherit from UIElement / WrappedObject first, whose initialisers do not chain to this one,
+    # so the instance attribute is never set for them.
+    _declarative_model = None
+
     def __init__(self, parent: Optional['UIElement'] = None):
         super().__init__(parent)
         self._declarative_model = None

@@ -31,7 +31,14 @@ class LinuxApplication(LinuxElement, UIApplication):
              return self.name
 
     def launch(self) -> None:
-        pass # Assumes already running for now
+        """
+            :raises: NotImplementedError always: a LinuxApplication wraps an application that is already running
+                     and carries no launch command.  Use :meth:`DeclarativeApplication.launch_or_attach` with an
+                     ``APPLICATION_COMMAND`` to start one.
+        """
+        raise NotImplementedError(
+            "LinuxApplication wraps a running application and has no launch command; use "
+            "DeclarativeApplication.launch_or_attach() with an APPLICATION_COMMAND to start one.")
 
     def terminate(self) -> None:
         raise NotImplementedError("Terminate is not yet implemented for Linux applications.")
@@ -61,7 +68,15 @@ class LinuxApplication(LinuxElement, UIApplication):
                 # For now assuming pyatspi specific role check as we know the agent uses pyatspi underlying
                 # But ideally we should ask agent "is_window(element)"
                 if pyatspi and (role == pyatspi.ROLE_FRAME or role == pyatspi.ROLE_DIALOG or role == pyatspi.ROLE_FILE_CHOOSER):
-                    windows.append(LinuxWindow(child, self.access_agent, self.wm_agent, parent=self))
+                    # The native (compositor) window gives the window's true screen position, which corrects the
+                    # window-relative AT-SPI coordinates of its elements under GNOME Wayland.
+                    native_window = None
+                    wm_agent = self.wm_agent
+                    window_name = self.access_agent.get_name(child)
+                    if wm_agent is not None and window_name and hasattr(wm_agent, 'find_native_window'):
+                        native_window = wm_agent.find_native_window(window_name)
+                    windows.append(LinuxWindow(child, self.access_agent, wm_agent, parent=self,
+                                               native_window=native_window))
             except Exception:
                 continue
                 

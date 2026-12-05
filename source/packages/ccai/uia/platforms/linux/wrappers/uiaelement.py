@@ -1,8 +1,9 @@
 
 import weakref
 from typing import Any, Optional, List
+from ccai.uia.namepatterns import match_name_pattern
 from ccai.uia.platforms.base import UIElement
-from ccai.uia.platforms.linux.agents.linuxbaseagents import AccessibilityAgent, WindowManagerAgent
+from ccai.uia.platforms.linux.agents.linuxbaseagents import AccessibilityAgent, WindowManagerAgent, escape_send_keys
 from ccai.uia.exceptions import (
     InteractionError,
     PlatformNotSupportedError,
@@ -14,6 +15,11 @@ class LinuxElement(UIElement):
     """
     def __init__(self, native_obj: Any, access_agent: AccessibilityAgent, wm_agent: WindowManagerAgent, parent: Optional[UIElement] = None):
         super().__init__(parent)
+        # UIElement holds the parent through a weak reference, but the intermediate wrappers created while a
+        # search walks the tree are referenced by nothing else, so the chain up to the LinuxWindow (whose
+        # compositor position corrects AT-SPI coordinates in 'bounds') would be collected.  Parents never
+        # reference their child wrappers, so this strong reference creates no cycle.
+        self._parent_keepalive = parent
         self._native_obj = native_obj
         self._access_agent = weakref.ref(access_agent)
         self._wm_agent = weakref.ref(wm_agent) if wm_agent else None
@@ -132,6 +138,26 @@ class LinuxElement(UIElement):
              pass
         return False
 
+    def _has_state(self, state_name: str) -> bool:
+        """
+            Checks the element's accessibility states for a state given by its lower-case name ('focused').
+        """
+        rtnval = False
+        upper_name = state_name.upper()
+        for state in self.access_agent.get_states(self._native_obj):
+            state_text = str(state)
+            if state_text == state_name or state_text.endswith(upper_name):
+                rtnval = True
+                break
+        return rtnval
+
+    def _has_keyboard_focus(self) -> bool:
+        """
+            True when keyboard input sent now lands on this element: it reports the focused state.
+        """
+        rtnval = self._has_state("focused")
+        return rtnval
+
     def click(self) -> None:
         """
             Attempts to perform a click action via the Accessibility Agent (Action interface).
@@ -143,8 +169,9 @@ class LinuxElement(UIElement):
         try:
             coords = self.access_agent.get_coordinates(self._native_obj)
             if coords:
-                x, y, w, h = coords
-                # Click center
+                # Click the centre of the offset-corrected bounds (the same rectangle drag_to and the menus use);
+                # the raw AT-SPI coordinates are window-relative under GNOME Wayland.
+                x, y, w, h = self.bounds
                 center_x = x + (w // 2)
                 center_y = y + (h // 2)
                 
@@ -152,13 +179,24 @@ class LinuxElement(UIElement):
                     self.wm_agent.click(center_x, center_y)
                     return
         except Exception as e:
-            raise InteractionError(f"Fallback click failed: {e}")
+            raise InteractionError(f"Fallback click failed: {e}") from e
 
         raise InteractionError("Click action failed or not supported by this element.")
 
-    def type_keys(self, keys: str) -> None:
+    def type_keys(self, keys: str, *, require_focus: bool = True) -> None:
         """
-            Types keys using the Window Manager Agent.
+            Types keys using the Window Manager Agent, in the agent's ``send_keys`` grammar ('%' Alt, '^' Control,
+            '+' Shift, '{TOKEN}' named keys).  Keyboard input goes to whatever has the input focus, so the
+            element is focused first.
+
+            :param keys: The key string.
+            :param require_focus: True (the default) to refuse to type unless the element took the focus or
+                                  already has it; False to type into whatever has the focus, for elements that
+                                  cannot take the focus themselves.
+
+            :raises: PlatformNotSupportedError when there is no window manager agent.
+            :raises: InteractionError when the element could not be focused (and ``require_focus`` is True), or
+                     when the keys could not be sent.
         """
         if not self.wm_agent:
              raise PlatformNotSupportedError(
@@ -166,15 +204,26 @@ class LinuxElement(UIElement):
                  "On Wayland systems, X11 is not available."
              )
         
-        self.grab_focus()
+        focused = self.grab_focus()
+        if require_focus and not focused and not self._has_keyboard_focus():
+            errmsg = ("Unable to type into {!r}: the element did not take the keyboard focus.  Pass "
+                      "require_focus=False to type into whatever has the focus.").format(self)
+            raise InteractionError(errmsg)
+
         try:
             self.wm_agent.send_keys(None, keys)
         except Exception as e:
-            raise InteractionError(f"Failed to type keys: {e}")
+            raise InteractionError(f"Failed to type keys: {e}") from e
         return
 
     def set_text(self, text: str) -> None:
-        self.type_keys(text)
+        """
+            Types ``text`` literally: '+', '^', '%' and '{' are typed as themselves, not read as modifiers or
+            named keys.
+
+            :param text: The text to type.
+        """
+        self.type_keys(escape_send_keys(text))
         return
 
     def _create_child_wrapper(self, native_child: Any) -> 'LinuxElement':
@@ -263,17 +312,7 @@ class LinuxElement(UIElement):
             return False
             
         if name:
-            el_name = element.name or ""
-            if name.startswith('~'):
-                if name[1:] not in el_name:
-                    return False
-            elif name.endswith('*'):
-                 if not el_name.startswith(name[:-1]):
-                     return False
-            elif name.startswith('*'):
-                 if not el_name.endswith(name[1:]):
-                     return False
-            elif element.name != name:
+            if not match_name_pattern(name, element.name):
                 return False
                 
         return True

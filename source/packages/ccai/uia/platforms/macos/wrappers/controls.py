@@ -84,7 +84,9 @@ class MacUIList(UiaAccessibilityElement, UIList):
             item.click()
     
     def scroll_to_item(self, index: int) -> None:
-        pass
+        raise NotImplementedError(
+            "MacUIList.scroll_to_item is not implemented: scrolling a list item into view needs the AXScrollToVisible "
+            "action, which this wrapper does not drive yet.")
 
 class MacUIMenuItem(UiaAccessibilityElement, UIMenuItem):
     """
@@ -109,13 +111,16 @@ class MacUIMenu(UiaAccessibilityElement, UIMenu):
     """
     @property
     def is_open(self) -> bool:
-        return True 
+        raise NotImplementedError(
+            "MacUIMenu.is_open is not implemented: the menu's open state is not read from the accessibility tree yet.")
 
     def open(self) -> None:
         self.click()
 
     def close(self) -> None:
-        pass
+        raise NotImplementedError(
+            "MacUIMenu.close is not implemented: closing an open menu (AXCancel or Escape) is not driven by this "
+            "wrapper yet.")
 
     def get_item(self, name: str) -> Optional[UIMenuItem]:
         child = self.find_element(name=name, recursive=False)

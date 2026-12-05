@@ -214,6 +214,43 @@ def test_matches_checks_identifier():
     return
 
 
+def test_matches_compares_the_role_name():
+    """
+        An element whose ``role`` is a platform enum (pyatspi's ``str()`` is
+        ``ROLE_FRAME``) matches a hint through its human-readable ``role_name``
+        (MYT-523).
+    """
+
+    class EnumRoleElement:
+
+        def __init__(self):
+            self.role = object()
+            self.role_name = "frame"
+            self.name = "Calculator"
+            return
+
+    testbase.assert_true(WindowHint(role="frame").matches(EnumRoleElement()), "role_name agrees")
+    testbase.assert_false(WindowHint(role="dialog").matches(EnumRoleElement()), "role_name differs")
+
+    return
+
+
+def test_matches_honours_name_patterns():
+    """
+        The hint name uses the finders' pattern grammar: ``~text`` and ``*text*``
+        contain, ``text*`` starts and ``*text`` ends with *text* (MYT-523, MYT-830).
+    """
+    element = FakeElement("Untitled 1 - LibreOffice Calc", "frame")
+
+    testbase.assert_true(ElementHint(name="~LibreOffice Calc").matches(element), "contains")
+    testbase.assert_true(ElementHint(name="*LibreOffice*").matches(element), "star contains")
+    testbase.assert_true(ElementHint(name="Untitled*").matches(element), "prefix")
+    testbase.assert_true(ElementHint(name="*Calc").matches(element), "suffix")
+    testbase.assert_false(ElementHint(name="~Writer").matches(element), "missing substring")
+
+    return
+
+
 def test_specialised_hints_carry_default_roles():
     """
         Each specialised hint fixes the element type and the accessibility role it
@@ -311,8 +348,8 @@ def test_match_filters_prefers_role_name():
 
 def test_match_filters_wildcards():
     """
-        ``Calc*`` matches a prefix, ``*tor`` a suffix, ``~cul`` a substring, ``*``
-        anything; a missing property never matches.
+        ``Calc*`` matches a prefix, ``*tor`` a suffix, ``~cul`` and ``*alcul*`` a
+        substring (MYT-830), ``*`` anything; a missing property never matches.
     """
     hint = ElementHint()
     element = FakeElement("Calculator", "frame")
@@ -321,6 +358,8 @@ def test_match_filters_wildcards():
     testbase.assert_true(hint._match_filters(element, {"name": "*tor"}), "suffix")
     testbase.assert_true(hint._match_filters(element, {"name": "~cul"}), "contains")
     testbase.assert_true(hint._match_filters(element, {"name": "*"}), "any")
+    testbase.assert_true(hint._match_filters(element, {"name": "*alcul*"}), "star contains")
+    testbase.assert_false(hint._match_filters(element, {"name": "*zzz*"}), "star missing substring")
     testbase.assert_false(hint._match_filters(element, {"name": "Xalc*"}), "wrong prefix")
     testbase.assert_false(hint._match_filters(element, {"name": "~zzz"}), "missing substring")
     testbase.assert_false(hint._match_filters(element, {"nonexistent": "x"}), "missing property")

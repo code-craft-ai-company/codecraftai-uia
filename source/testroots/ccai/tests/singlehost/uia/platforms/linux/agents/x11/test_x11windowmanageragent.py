@@ -12,6 +12,9 @@ import string
 from ccai import testbase
 from ccai.testbase.properties import run_property, st
 
+from ccai.uia.exceptions import InteractionError
+from ccai.uia.platforms.linux.agents.linuxbaseagents import escape_send_keys
+
 from ccai.testshared.fakes.uia.fakexlib import FakeDisplayModule, FakeXlibEnvironment
 
 
@@ -248,16 +251,142 @@ def test_keypress_of_shifted_character_holds_shift_only_around_the_press():
     return
 
 
-def test_keypress_ignores_unmappable_characters():
+def test_keypress_reports_unmappable_characters():
     """
-        A character with no keycode on the display produces no events and no error.
+        A character with no keycode on the display produces no events and raises
+        ``InteractionError`` naming it, instead of being dropped silently (MYT-526).
     """
     with FakeXlibEnvironment(environ=X11_SESSION) as env:
         agent = env.create_agent()
 
-        agent.keypress("é")
+        raised = None
+        try:
+            agent.keypress("é")
+        except InteractionError as xcpt:
+            raised = xcpt
 
+        testbase.assert_true(raised is not None, "InteractionError raised")
+        testbase.assert_true("'é'" in str(raised), "the character is named in the message")
         testbase.assert_equal(env.xtest.key_events(), [])
+
+    return
+
+
+def test_send_keys_reports_unmappable_characters_before_typing():
+    """
+        ``send_keys`` checks every key before it types any, so a string with an
+        unmappable character raises ``InteractionError`` naming it and sends nothing
+        (MYT-526).
+    """
+    with FakeXlibEnvironment(environ=X11_SESSION) as env:
+        agent = env.create_agent()
+
+        raised = None
+        try:
+            agent.send_keys(None, "abé{F12}")
+        except InteractionError as xcpt:
+            raised = xcpt
+
+        testbase.assert_true(raised is not None, "InteractionError raised")
+        testbase.assert_true("'é'" in str(raised), "the character is named in the message")
+        testbase.assert_true("'F12'" in str(raised), "the unmappable token is named in the message")
+        testbase.assert_equal(env.xtest.key_events(), [])
+
+    return
+
+
+def test_send_keys_modifier_applies_to_named_key_token():
+    """
+        A modifier before a ``{TOKEN}`` is held across the named key: ``^{HOME}`` is
+        Control+Home and ``+{TAB}`` is Shift+Tab, not a literal ``^`` or ``+``
+        followed by the key (MYT-527).
+    """
+    with FakeXlibEnvironment(environ=X11_SESSION) as env:
+        agent = env.create_agent()
+        control = env.keycode_of("Control_L")
+        shift = env.keycode_of("Shift_L")
+
+        agent.send_keys(None, "^{HOME}+{TAB}")
+
+        expected = [("KeyPress", control)]
+        expected.extend(_press_release(env.keycode_of("Home")))
+        expected.append(("KeyRelease", control))
+        expected.append(("KeyPress", shift))
+        expected.extend(_press_release(env.keycode_of("Tab")))
+        expected.append(("KeyRelease", shift))
+        testbase.assert_equal(env.xtest.key_events(), expected)
+
+    return
+
+
+def test_send_keys_modifier_applies_to_braced_literal():
+    """
+        A modifier before an escaped character applies to that character:
+        ``^{+}`` is Control held around the ``+`` key.
+    """
+    with FakeXlibEnvironment(environ=X11_SESSION) as env:
+        agent = env.create_agent()
+        control = env.keycode_of("Control_L")
+        shift = env.keycode_of("Shift_L")
+
+        agent.send_keys(None, "^{+}")
+
+        expected = [("KeyPress", control)]
+        expected.extend(_shifted_press_release(env.keycode_of("equal"), shift))
+        expected.append(("KeyRelease", control))
+        testbase.assert_equal(env.xtest.key_events(), expected)
+
+    return
+
+
+def test_send_keys_of_escaped_text_types_every_character_literally():
+    """
+        Text passed through ``escape_send_keys`` is typed character for character:
+        the modifier characters and braces never press Alt or Control (MYT-140).
+    """
+    text = "=A1+B1 50% a^b {x}"
+    with FakeXlibEnvironment(environ=X11_SESSION) as env:
+        agent = env.create_agent()
+        shift = env.keycode_of("Shift_L")
+        control = env.keycode_of("Control_L")
+        alt = env.keycode_of("Alt_L")
+
+        agent.send_keys(None, escape_send_keys(text))
+
+        pressed = [detail for kind, detail in env.xtest.key_events() if kind == "KeyPress"]
+        testbase.assert_false(control in pressed, "Control was never pressed")
+        testbase.assert_false(alt in pressed, "Alt was never pressed")
+        typed = [keycode for keycode in pressed if keycode != shift]
+        expected = [env.keycode_of(char if char != " " else "space") for char in text]
+        testbase.assert_equal(typed, expected)
+
+    return
+
+
+def test_click_failure_is_reported():
+    """
+        A failing XTest call surfaces as ``InteractionError`` chained to the X
+        error instead of being printed and reported as success (MYT-528).
+    """
+    with FakeXlibEnvironment(environ=X11_SESSION) as env:
+        agent = env.create_agent()
+        failure = OSError("X connection lost")
+
+        def broken_fake_input(*args, **kwargs):
+            raise failure
+
+        env.xtest.fake_input = broken_fake_input
+
+        for action in (lambda: agent.click(10, 10), lambda: agent.move_mouse(10, 10),
+                       lambda: agent.drag_and_drop(0, 0, 10, 10)):
+            raised = None
+            try:
+                action()
+            except InteractionError as xcpt:
+                raised = xcpt
+
+            testbase.assert_true(raised is not None, "InteractionError raised")
+            testbase.assert_true(raised.__cause__ is failure, "the X error is chained")
 
     return
 

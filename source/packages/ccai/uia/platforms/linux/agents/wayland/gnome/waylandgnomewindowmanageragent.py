@@ -10,11 +10,16 @@ from types import TracebackType
 from typing import Any, List, Optional, Type
 import os
 import time
+from ccai.uia.exceptions import InteractionError
 from ccai.uia.platforms.linux.agents.x11.x11windowmanageragent import X11WindowManagerAgent
 from ccai.uia.platforms.linux.agents.wayland.gnome.broker_client import BrokerClient
 
 # The uinput ioctl that destroys the virtual device created with UI_DEV_CREATE (0x5501).
 UI_DEV_DESTROY = 0x5502
+
+# The uinput relative-motion units per logical pixel used when no scale is configured and the Automation
+# Broker cannot report its output scale (the value the agent used unconditionally before it was configurable).
+FALLBACK_INPUT_SCALE_FACTOR = 0.5
 
 class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
     """
@@ -29,12 +34,18 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
     :meth:`close` as a fallback for agents that were never closed.
     """
 
-    def __init__(self):
+    def __init__(self, input_scale_factor: Optional[float] = None):
         """
-        Initialize Wayland Gnome agent.
+            Initialize Wayland Gnome agent.
+
+            :param input_scale_factor: The uinput relative-motion units emitted per logical pixel of pointer
+                                       travel.  When omitted, the scale of the primary output reported by the
+                                       Automation Broker is used, and :data:`FALLBACK_INPUT_SCALE_FACTOR` when the
+                                       broker cannot report one.
         """
         # Set first so close() and __del__ find it even when the constructor raises below.
         self._uinput_fd = None
+        self._input_scale_factor = input_scale_factor
 
         self._wayland_display = os.environ.get('WAYLAND_DISPLAY')
         if not self._wayland_display:
@@ -78,7 +89,42 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
             self._gdk = None
             self._gdk_display = None
 
-        self._input_scale_factor = 0.5 # Default, might need tuning
+        return
+
+    @property
+    def input_scale_factor(self) -> float:
+        """
+            The uinput relative-motion units emitted per logical pixel of pointer travel.  Unless one was given to
+            the constructor, it is read once, on first use, from the scale of the Automation Broker's primary
+            output (the first output when none is primary), falling back to :data:`FALLBACK_INPUT_SCALE_FACTOR`
+            when the broker is unavailable or reports no scale.
+        """
+        if self._input_scale_factor is None:
+            scale = None
+            if self._broker is not None:
+                try:
+                    outputs = self._broker.list_outputs()
+                    chosen = None
+                    for output in outputs or []:
+                        if output.get('primary'):
+                            chosen = output
+                            break
+                    if chosen is None and outputs:
+                        chosen = outputs[0]
+                    if chosen is not None:
+                        scale = chosen.get('scale')
+                except RuntimeError as xcpt:
+                    # BrokerClient reports every broker failure as RuntimeError; without a broker answer the
+                    # fallback scale below is used, as the agent does for its other broker queries.
+                    print(f"Warning: Automation Broker output scale unavailable: {xcpt}")
+
+            if not scale:
+                scale = FALLBACK_INPUT_SCALE_FACTOR
+
+            self._input_scale_factor = float(scale)
+
+        rtnval = self._input_scale_factor
+        return rtnval
 
     def find_native_window(self, name_pattern: str) -> Any:
         """
@@ -253,6 +299,15 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
         self._emit(0x00, 0, 0)
 
     def move_mouse(self, x: int, y: int, sync: bool = True) -> None:
+        """
+            Moves the pointer with uinput relative motion.
+
+            :param x: The target x coordinate, in logical pixels.
+            :param y: The target y coordinate, in logical pixels.
+            :param sync: True to first drive the pointer into the top-left corner so the motion starts from (0, 0).
+
+            :raises: InteractionError, chained to the OS error, when the uinput device rejects an event.
+        """
         if self._uinput_fd is None:
             return super().move_mouse(x, y)
             
@@ -271,41 +326,47 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
             dx = x - self._last_x
             dy = y - self._last_y
             
-            target_rel_x = int(dx * self._input_scale_factor)
-            target_rel_y = int(dy * self._input_scale_factor)
+            # The exact (fractional) travel in uinput units.  Each step emits the difference between the rounded
+            # cumulative target and what was already emitted, so the steps always add up to the rounded total.
+            target_rel_x = dx * self.input_scale_factor
+            target_rel_y = dy * self.input_scale_factor
             
-            steps = 10 
-            sx = int(target_rel_x / steps)
-            sy = int(target_rel_y / steps)
-            rem_x = target_rel_x % steps
-            rem_y = target_rel_y % steps
-            
-            for _ in range(steps):
-                self._emit(0x02, 0x00, sx)
-                self._emit(0x02, 0x01, sy)
+            steps = 10
+            emitted_x = 0
+            emitted_y = 0
+            for step in range(1, steps + 1):
+                want_x = round(target_rel_x * step / steps)
+                want_y = round(target_rel_y * step / steps)
+                self._emit(0x02, 0x00, want_x - emitted_x)
+                self._emit(0x02, 0x01, want_y - emitted_y)
                 self._emit_syn()
+                emitted_x = want_x
+                emitted_y = want_y
                 time.sleep(0.005)
                 
-            if rem_x or rem_y:
-                self._emit(0x02, 0x00, rem_x)
-                self._emit(0x02, 0x01, rem_y)
-                self._emit_syn()
-            
             self._last_x = x
             self._last_y = y
             time.sleep(0.05)
             
-        except Exception as e:
-            print(f"Wayland move_mouse failed: {e}")
+        except OSError as xcpt:
+            errmsg = "Wayland move_mouse to ({}, {}) failed: {}".format(x, y, xcpt)
+            raise InteractionError(errmsg) from xcpt
 
         return None
 
     def click(self, x: int, y: int) -> None:
+        """
+            Moves to screen coordinates and clicks the left button with uinput.  A failed move aborts the click
+            before the button is pressed.
+
+            :raises: InteractionError, chained to the OS error, when the uinput device rejects an event.
+        """
         if self._uinput_fd is None:
             return super().click(x, y)
             
+        self.move_mouse(x, y)
+
         try:
-            self.move_mouse(x, y)
             time.sleep(0.1)
             self._emit(0x01, 0x110, 1) # Press
             self._emit_syn()
@@ -313,18 +374,24 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
             self._emit(0x01, 0x110, 0) # Release
             self._emit_syn()
             time.sleep(0.1)
-        except Exception as e:
-            print(f"Wayland click failed: {e}")
+        except OSError as xcpt:
+            errmsg = "Wayland click at ({}, {}) failed: {}".format(x, y, xcpt)
+            raise InteractionError(errmsg) from xcpt
 
         return None
 
     def drag_and_drop(self, start_x: int, start_y: int, end_x: int, end_y: int, duration: float = 0.5) -> None:
-        # Implementation same as before
+        """
+            Drags with the left button held from the start to the end coordinates using uinput relative motion.
+
+            :raises: InteractionError, chained to the OS error, when the uinput device rejects an event.
+        """
         if self._uinput_fd is None:
             return super().drag_and_drop(start_x, start_y, end_x, end_y, duration)
 
+        self.move_mouse(start_x, start_y)
+
         try:
-            self.move_mouse(start_x, start_y)
             time.sleep(0.2)
             self._emit(0x01, 0x110, 1)
             self._emit_syn()
@@ -332,29 +399,35 @@ class WaylandGnomeWindowManagerAgent(X11WindowManagerAgent):
             
             steps = 20
             dt = duration / steps
-            curr_x, curr_y = start_x, start_y
             
+            # The exact travel in uinput units; each step emits the rounded cumulative target minus what was
+            # already emitted, so short drags are not truncated to zero and the steps add up to the total.
+            target_rel_x = (end_x - start_x) * self.input_scale_factor
+            target_rel_y = (end_y - start_y) * self.input_scale_factor
+            emitted_x = 0
+            emitted_y = 0
+
             for i in range(steps):
-                next_x = int(start_x + (end_x - start_x) * (i + 1) / steps)
-                next_y = int(start_y + (end_y - start_y) * (i + 1) / steps)
-                
-                dx = next_x - curr_x
-                dy = next_y - curr_y
+                want_x = round(target_rel_x * (i + 1) / steps)
+                want_y = round(target_rel_y * (i + 1) / steps)
                 
                 # Relative move
-                self._emit(0x02, 0x00, int(dx * self._input_scale_factor))
-                self._emit(0x02, 0x01, int(dy * self._input_scale_factor))
+                self._emit(0x02, 0x00, want_x - emitted_x)
+                self._emit(0x02, 0x01, want_y - emitted_y)
                 self._emit_syn()
                 
-                curr_x, curr_y = next_x, next_y
+                emitted_x = want_x
+                emitted_y = want_y
                 time.sleep(dt)
                 
             self._emit(0x01, 0x110, 0)
             self._emit_syn()
             time.sleep(0.1)
             
-        except Exception as e:
-            print(f"Wayland drag_and_drop failed: {e}")
+        except OSError as xcpt:
+            errmsg = "Wayland drag_and_drop from ({}, {}) to ({}, {}) failed: {}".format(
+                start_x, start_y, end_x, end_y, xcpt)
+            raise InteractionError(errmsg) from xcpt
 
         return None
     

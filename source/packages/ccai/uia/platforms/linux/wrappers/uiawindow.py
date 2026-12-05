@@ -4,6 +4,7 @@ from ccai.uia.platforms.base import UIWindow
 from ccai.uia.platforms.linux.wrappers.uiaelement import LinuxElement
 from ccai.uia.platforms.linux.agents.linuxbaseagents import AccessibilityAgent, WindowManagerAgent
 from ccai.uia.platforms.base import UIWindow, UIElement
+from ccai.uia.exceptions import InteractionError
 
 class LinuxWindow(LinuxElement, UIWindow):
     """
@@ -70,17 +71,28 @@ class LinuxWindow(LinuxElement, UIWindow):
     def restore(self) -> None:
         raise NotImplementedError("Restore is not yet implemented for Linux windows.")
 
+    def _has_keyboard_focus(self) -> bool:
+        """
+            True when keyboard input sent now lands in this window: the window is active, or reports the
+            focused state.  Windows take the focus through activation rather than AT-SPI grabFocus.
+        """
+        rtnval = self._has_state("active") or self._has_state("focused")
+        return rtnval
+
     def activate(self) -> None:
         """
             Activates the window (brings it to foreground).
             
             Uses AT-SPI grabFocus as primary method for compatibility with both
             X11 and Wayland applications. X11 focus is attempted as a fallback.
+
+            :raises: InteractionError when no strategy focused the window and it is not active.
         """
         # Primary method: Use AT-SPI to grab focus
         # This works for both X11 and Wayland applications
+        focused = False
         try:
-            self.grab_focus()
+            focused = self.grab_focus()
             # Give the window manager time to process the focus request
             import time
             time.sleep(0.2)
@@ -89,17 +101,11 @@ class LinuxWindow(LinuxElement, UIWindow):
         
         # Secondary method: Try X11/Wayland window manager focus
         # This only works for X11 applications, but we attempt it anyway
+        name = self.name
         if self.wm_agent:
              # First try using the window name from accessibility tree
-             name = self.name
              if name:
                  success = self.wm_agent.focus_window(name)
-                 if success:
-                     return
-             
-             # Try a simpler search - just look for 'Calc' for LibreOffice
-             if name and 'Calc' in name:
-                 success = self.wm_agent.focus_window('Calc')
                  if success:
                      return
              
@@ -109,10 +115,17 @@ class LinuxWindow(LinuxElement, UIWindow):
              try:
                  app_name = self._native_obj.get_application().name
                  if app_name and app_name != name:
-                     self.wm_agent.focus_window(app_name)
+                     if self.wm_agent.focus_window(app_name):
+                         return
              except Exception:
                  # Last-resort focus attempt; a native object without a resolvable application leaves focus unchanged.
                  pass
+
+        if not focused and not self._has_keyboard_focus():
+            errmsg = "Unable to activate window {!r}: neither AT-SPI nor the window manager could focus it.".format(
+                name)
+            raise InteractionError(errmsg)
+        return
     
     def bring_to_front(self) -> None:
         """Brings window to front by activating it."""
