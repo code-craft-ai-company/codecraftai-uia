@@ -90,7 +90,8 @@ def verify_calculator():
                 # 2. shift/special chars (+)
                 # 3. action keys (=)
                 print("  Typing '12+34='...")
-                main_window.type_keys("12+34=")
+                # '+' is the Shift modifier in the type_keys grammar; '{+}' types the plus sign itself.
+                main_window.type_keys("12{+}34=")
                 time.sleep(0.5)
                 # Send Return just in case = didn't trigger
                 # main_window.type_keys("\n") 

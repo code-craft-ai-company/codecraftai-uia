@@ -21,6 +21,7 @@ from ccai.uia.platforms.base import (
     UIProgressBar,
     UISlider,
 )
+from ccai.uia.namepatterns import match_name_pattern
 from ccai.uia.wellknown import UiaControllerSingleton
 
 T = TypeVar('T', bound=UIElement)
@@ -86,9 +87,11 @@ class ElementHint(Generic[T]):
 
         # Match Role
         if self.role:
-            # Try to get role from element
+            # Prefer the human-readable role name (the AT-SPI Role enum's str() is e.g. 'ROLE_FRAME'), as the
+            # finders and the path filters do; fall back to the role itself, which some platforms return as a string.
+            el_role_name = getattr(element, "role_name", None)
             el_role = getattr(element, "role", None)
-            if el_role != self.role:
+            if el_role_name != self.role and el_role != self.role:
                 # Some platforms might return role as enum or string
                 if str(el_role) != self.role:
                     return False
@@ -96,11 +99,11 @@ class ElementHint(Generic[T]):
         # Match Name
         search_name = self.name or self.access_name
         if search_name:
-            # Try name and title
+            # Try name and title, with the name pattern grammar the finders use ('~x', '*x*', 'x*', '*x').
             el_name = getattr(element, "name", "")
             el_title = getattr(element, "title", "")
             
-            if el_name != search_name and el_title != search_name:
+            if not match_name_pattern(search_name, el_name) and not match_name_pattern(search_name, el_title):
                 return False
 
         # Match Identifier
@@ -292,31 +295,10 @@ class ElementHint(Generic[T]):
                 
             val_str = str(val)
             
-            # Check match
-            if v == '*':
-                continue
-            elif v.startswith('~'):
-                # contains
-                target = v[1:]
-                if target not in val_str:
-                    return False
-            elif '*' in v:
-                # wildcard pattern - simplified
-                # only support * at end for now e.g. Calc*
-                if v.endswith('*'):
-                    prefix = v[:-1]
-                    if not val_str.startswith(prefix):
-                        return False
-                elif v.startswith('*'):
-                    suffix = v[1:]
-                    if not val_str.endswith(suffix):
-                        return False
-                else: 
-                     # complex regex? fallback to equality
-                     if v != val_str: return False
-            else:
-                if v != val_str:
-                    return False
+            # Check match: '*' matches anything, '~x' and '*x*' contain x, 'x*' starts and '*x' ends with x,
+            # anything else is compared for equality (the same grammar the element finders use).
+            if not match_name_pattern(v, val_str):
+                return False
                     
         return True
 

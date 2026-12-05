@@ -94,8 +94,9 @@ class LinuxMenu(LinuxElement, UIMenu):
 
     def close(self) -> None:
         # Send Escape via the {ESC} token recognized by the X11 keymap
-        # (the X11 send_keys parser uses {TOKEN} syntax, not <TOKEN>).
-        self.type_keys("{ESC}")
+        # (the X11 send_keys parser uses {TOKEN} syntax, not <TOKEN>).  An open menu keeps the keyboard focus
+        # on its items rather than on itself, so the key goes to whatever has the focus.
+        self.type_keys("{ESC}", require_focus=False)
 
     def get_item(self, name: str) -> Optional[UIMenuItem]:
         children = self.access_agent.get_children(self._native_obj)

@@ -1,5 +1,5 @@
 
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 import time
 
 try:
@@ -11,6 +11,7 @@ except ImportError:
     # raises ImportError when the X display cannot be opened.
     pass
 
+from ccai.uia.exceptions import InteractionError
 from ccai.uia.platforms.linux.agents.linuxbaseagents import WindowManagerAgent
 
 class X11WindowManagerAgent(WindowManagerAgent):
@@ -361,15 +362,17 @@ class X11WindowManagerAgent(WindowManagerAgent):
         xtest.fake_input(self._display, X.KeyRelease, keycode)
         self._display.sync()
 
-    def keypress(self, char: str) -> None:
+    def _resolve_keycode(self, char: str) -> int:
         """
-        Simulates a complete key press (down and up) for a single character.
-        Handles shift key automatically based on character requirements.
+            Finds the keycode that types a character or a named key token.
+
+            :param char: A single character, or a key name such as 'ENTER' or 'F1'.
+
+            :returns: The keycode, or 0 when the current keyboard layout has no key for it.
         """
         self._setup_keymap()
         
         keycode = self._keymap.get(char)
-        keysym = None
 
         # Named tokens from send_keys ("{ENTER}", "{TAB}", "{F1}") arrive in the
         # caller's casing, while the keymap registers control keys in lower case.
@@ -384,12 +387,25 @@ class X11WindowManagerAgent(WindowManagerAgent):
                  keysym = XK.string_to_keysym(char)
                  keycode = self._display.keysym_to_keycode(keysym)
              except Exception:
-                 # A character that cannot be mapped leaves keycode unset and is skipped below.
+                 # A character that cannot be mapped leaves keycode unset; the caller reports it.
                  pass
         
+        rtnval = keycode if keycode else 0
+        return rtnval
+
+    def keypress(self, char: str) -> None:
+        """
+            Simulates a complete key press (down and up) for a single character.
+            Handles shift key automatically based on character requirements.
+
+            :param char: A single character, or a key name such as 'ENTER' or 'F1'.
+
+            :raises: InteractionError when the current keyboard layout has no key for ``char``.
+        """
+        keycode = self._resolve_keycode(char)
         if not keycode:
-            # print(f"Could not map char '{char}'")
-            return
+            errmsg = "Unable to type {!r}: no key on the current X keyboard layout produces it.".format(char)
+            raise InteractionError(errmsg)
 
         needs_shift = self._needs_shift(char)
         
@@ -397,27 +413,18 @@ class X11WindowManagerAgent(WindowManagerAgent):
         time.sleep(0.01)
         self.keyup(keycode)
         time.sleep(0.05)
+        return
 
-    def send_keys(self, window: Any, keys: str) -> None:
+    def _parse_send_keys(self, keys: str) -> List[Tuple[Optional[str], str]]:
         """
-        Sends a sequence of keys.
-        Supports logical modifiers:
-        % = Alt
-        ^ = Control
-        + = Shift
-        The modifier applies to the NEXT character only.
+            Splits a :meth:`send_keys` string into (modifier, key) pairs.
         
-        Supports escaping and special keys in {}:
-        {+}  -> types +
-        {%}  -> types %
-        {^}  -> types ^
-        {ENTER} -> types Enter
-        {TAB}   -> types Tab
+            :param keys: The key string.
         
-        Example: "%fa" -> Alt+f, then a.
-        Example: "{+}" -> types +
+            :returns: One pair per key to press; the modifier is '%', '^', '+' or None, and the key is a single
+                      character or the name inside a '{TOKEN}'.
         """
-        self._setup_keymap()
+        tokens = []
 
         i = 0
         n = len(keys)
@@ -425,16 +432,73 @@ class X11WindowManagerAgent(WindowManagerAgent):
             char = keys[i]
             modifier = None
             
-            # 1. Handle Modifiers
-            if char in ['%', '^', '+'] and i + 1 < n and keys[i+1] != '{':
-                 # Only treat as modifier if NOT followed by { (heuristic)
-                 # Actually, standard is +{KEY} means Shift+Key
-                 # So simple check: is it a modifier char?
-                 modifier = char
-                 i += 1
-                 if i >= n: break
-                 char = keys[i]
+            # A modifier applies to the next character or '{TOKEN}'; one with nothing after it is typed literally.
+            if char in ['%', '^', '+'] and i + 1 < n:
+                modifier = char
+                i += 1
+                char = keys[i]
             
+            if char == '{':
+                end = keys.find('}', i)
+                if end != -1:
+                    token = keys[i+1:end]
+                    i = end + 1
+                else:
+                    # No closing brace, treat as literal {
+                    token = '{'
+                    i += 1
+            else:
+                token = char
+                i += 1
+
+            tokens.append((modifier, token))
+
+        return tokens
+
+    def send_keys(self, window: Any, keys: str) -> None:
+        """
+            Sends a sequence of keys.
+            Supports logical modifiers:
+            % = Alt
+            ^ = Control
+            + = Shift
+            The modifier applies to the NEXT character or {TOKEN} only.
+
+            Supports escaping and special keys in {}:
+            {+}  -> types +
+            {%}  -> types %
+            {^}  -> types ^
+            {{}  -> types {
+            {ENTER} -> types Enter
+            {TAB}   -> types Tab
+
+            Example: "%fa" -> Alt+f, then a.
+            Example: "^{HOME}" -> Control+Home.
+            Example: "{+}" -> types +
+
+            Use :func:`ccai.uia.platforms.linux.agents.linuxbaseagents.escape_send_keys` to type literal text.
+
+            :param window: Unused; keys go to the window that has the input focus.
+            :param keys: The key string.
+
+            :raises: InteractionError, before any key is sent, when a character or token has no key on the
+                     current keyboard layout.
+        """
+        self._setup_keymap()
+
+        tokens = self._parse_send_keys(keys)
+
+        unmappable = []
+        for _modifier, token in tokens:
+            if not self._resolve_keycode(token) and token not in unmappable:
+                unmappable.append(token)
+
+        if len(unmappable) > 0:
+            errmsg = "Unable to type {!r}: no key on the current X keyboard layout produces {}.".format(
+                keys, ", ".join(repr(token) for token in unmappable))
+            raise InteractionError(errmsg)
+
+        for modifier, token in tokens:
             # Determine modifier keycode
             mod_keycode = 0
             if modifier == '%':
@@ -460,35 +524,21 @@ class X11WindowManagerAgent(WindowManagerAgent):
             if mod_keycode:
                  self.keydown(mod_keycode, False)
             
-            # 2. Handle Token {KEY} or regular char
-            if char == '{':
-                # Find closing }
-                end = keys.find('}', i)
-                if end != -1:
-                    token = keys[i+1:end]
-                    # Handle escaped char or special key
-                    if len(token) == 1:
-                         self.keypress(token)
-                    else:
-                         # Map specific tokens if needed, e.g. ENTER
-                         # self.keypress handles char strings, but maybe not names?
-                         # Our keypress logic does heuristic mapping.
-                         # Try mapping token.lower() to keymap
-                         self.keypress(token) 
-                    i = end + 1
-                else:
-                    # No closing brace, treat as literal {
-                    self.keypress('{')
-                    i += 1
-            else:
-                self.keypress(char)
-                i += 1
-            
-            # Release modifier
-            if mod_keycode:
-                 self.keyup(mod_keycode)
+            try:
+                self.keypress(token)
+            finally:
+                # Release modifier, also when the key press failed, so no modifier is left held down.
+                if mod_keycode:
+                     self.keyup(mod_keycode)
+
+        return
 
     def click(self, x: int, y: int) -> None:
+        """
+            Clicks the left mouse button at screen coordinates through XTest.
+
+            :raises: InteractionError, chained to the X error, when the click cannot be sent.
+        """
         try:
             xtest.fake_input(self._display, X.MotionNotify, x=x, y=y)
             self._display.sync()
@@ -499,12 +549,16 @@ class X11WindowManagerAgent(WindowManagerAgent):
             xtest.fake_input(self._display, X.ButtonRelease, 1)
             self._display.sync()
             time.sleep(0.1)
-        except Exception as e:
-            print(f"XTest click failed: {e}")
+        except Exception as xcpt:
+            errmsg = "XTest click at ({}, {}) failed: {}".format(x, y, xcpt)
+            raise InteractionError(errmsg) from xcpt
+        return
 
     def drag_and_drop(self, start_x: int, start_y: int, end_x: int, end_y: int, duration: float = 0.5) -> None:
         """
-        Simulate a drag and drop operation using mouse events.
+            Simulate a drag and drop operation using mouse events.
+
+            :raises: InteractionError, chained to the X error, when the drag cannot be sent.
         """
         try:
             # Move to start
@@ -532,18 +586,25 @@ class X11WindowManagerAgent(WindowManagerAgent):
             self._display.sync()
             time.sleep(0.1)
             
-        except Exception as e:
-            print(f"XTest drag_and_drop failed: {e}")
+        except Exception as xcpt:
+            errmsg = "XTest drag_and_drop from ({}, {}) to ({}, {}) failed: {}".format(
+                start_x, start_y, end_x, end_y, xcpt)
+            raise InteractionError(errmsg) from xcpt
+        return
 
     def move_mouse(self, x: int, y: int) -> None:
         """
-        Moves the mouse pointer to the specified coordinates.
+            Moves the mouse pointer to the specified coordinates.
+
+            :raises: InteractionError, chained to the X error, when the motion cannot be sent.
         """
         try:
             xtest.fake_input(self._display, X.MotionNotify, x=x, y=y)
             self._display.flush()
-        except Exception as e:
-            print(f"XTest move_mouse failed: {e}")
+        except Exception as xcpt:
+            errmsg = "XTest move_mouse to ({}, {}) failed: {}".format(x, y, xcpt)
+            raise InteractionError(errmsg) from xcpt
+        return
 
     def get_displays(self) -> List[dict]:
         """

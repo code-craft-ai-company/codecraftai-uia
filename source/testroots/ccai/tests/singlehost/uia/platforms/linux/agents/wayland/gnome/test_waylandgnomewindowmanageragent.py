@@ -13,15 +13,20 @@ import gc
 import os
 
 from contextlib import ExitStack
+from unittest.mock import patch
 
 from ccai import testbase
 from ccai.errors.exceptions import SkipError
+from ccai.testbase.properties import run_property, st
 
+from ccai.uia.exceptions import InteractionError
+from ccai.uia.platforms.linux.agents.wayland.gnome import waylandgnomewindowmanageragent as agentmodule
 from ccai.uia.platforms.linux.agents.wayland.gnome.waylandgnomewindowmanageragent import WaylandGnomeWindowManagerAgent
 
 from ccai.testshared.fakes.uia.fakeuinput import (
     UI_DEV_CREATE,
     UI_DEV_DESTROY,
+    FakeBrokerClient,
     FakeUinputDevice,
     enter_fake_wayland_session,
 )
@@ -172,5 +177,208 @@ def test_failed_setup_releases_the_descriptor():
         request_count = len(device.ioctls)
         agent.close()
         testbase.assert_equal(len(device.ioctls), request_count)
+
+    return
+
+
+EV_KEY = 0x01
+EV_REL = 0x02
+REL_X = 0x00
+REL_Y = 0x01
+
+
+class _OutputsBrokerClient(FakeBrokerClient):
+    """
+        A broker stand-in that reports two outputs, the second one primary.
+    """
+
+    def list_outputs(self) -> list:
+        rtnval = [{"id": 1, "primary": False, "scale": 1.0}, {"id": 2, "primary": True, "scale": 2.0}]
+        return rtnval
+
+
+class _FailingBrokerClient(FakeBrokerClient):
+    """
+        A broker stand-in whose queries fail the way BrokerClient reports a broker that is not running.
+    """
+
+    def list_outputs(self) -> list:
+        raise RuntimeError("Automation Broker socket not found")
+
+
+def _create_recording_agent(stack: ExitStack, device: FakeUinputDevice, **kwargs) -> WaylandGnomeWindowManagerAgent:
+    """
+        Creates the agent in a fake session and replaces its uinput writer with one that records the
+        (type, code, value) events in ``agent.emitted``.
+    """
+    enter_fake_wayland_session(stack, device)
+    agent = WaylandGnomeWindowManagerAgent(**kwargs)
+    stack.callback(agent.close)
+    agent.emitted = []
+
+    def record(ev_type: int, code: int, value: int) -> None:
+        agent.emitted.append((ev_type, code, value))
+        return
+
+    agent._emit = record
+    return agent
+
+
+def _rel_totals(events: list) -> tuple:
+    """
+        The summed REL_X and REL_Y motion of an event list.
+    """
+    rel_x = sum(value for ev_type, code, value in events if ev_type == EV_REL and code == REL_X)
+    rel_y = sum(value for ev_type, code, value in events if ev_type == EV_REL and code == REL_Y)
+    rtnval = (rel_x, rel_y)
+    return rtnval
+
+
+def test_move_mouse_relative_motion_adds_up_for_negative_deltas():
+    """
+        A move with a negative delta emits motion that adds up to the scaled
+        distance; truncating each step toward zero used to lose most of it (MYT-525).
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        agent = _create_recording_agent(stack, FakeUinputDevice(), input_scale_factor=0.5)
+        agent._last_x = 500
+        agent._last_y = 500
+
+        agent.move_mouse(450, 475, sync=False)
+
+        rel_x, rel_y = _rel_totals(agent.emitted)
+        testbase.assert_equal(rel_x, -25)
+        testbase.assert_true(abs(rel_y - (-12.5)) <= 0.5, "y motion {} is the rounded -12.5".format(rel_y))
+        testbase.assert_equal((agent._last_x, agent._last_y), (450, 475))
+
+    return
+
+
+def test_move_mouse_relative_motion_adds_up_for_any_delta():
+    """
+        For any start and target the emitted motion is the scaled distance, rounded.
+    """
+    _require_posix_open_flags()
+
+    def check(start_x: int, start_y: int, x: int, y: int) -> None:
+        with ExitStack() as stack:
+            agent = _create_recording_agent(stack, FakeUinputDevice(), input_scale_factor=0.5)
+            agent._last_x = start_x
+            agent._last_y = start_y
+
+            agent.move_mouse(x, y, sync=False)
+
+            rel_x, rel_y = _rel_totals(agent.emitted)
+            testbase.assert_equal(rel_x, round((x - start_x) * 0.5))
+            testbase.assert_equal(rel_y, round((y - start_y) * 0.5))
+        return
+
+    run_property(check, max_examples=30, start_x=st.integers(0, 2000), start_y=st.integers(0, 2000),
+                 x=st.integers(0, 2000), y=st.integers(0, 2000))
+
+    return
+
+
+def test_short_drag_moves_the_full_distance():
+    """
+        A short drag emits the full scaled distance between the button press and
+        release; truncating each of the twenty steps used to drop most of it (MYT-525).
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        agent = _create_recording_agent(stack, FakeUinputDevice(), input_scale_factor=0.5)
+
+        agent.drag_and_drop(100, 100, 110, 130)
+
+        press_index = agent.emitted.index((EV_KEY, 0x110, 1))
+        release_index = agent.emitted.index((EV_KEY, 0x110, 0))
+        rel_x, rel_y = _rel_totals(agent.emitted[press_index:release_index])
+        testbase.assert_equal((rel_x, rel_y), (5, 15))
+
+    return
+
+
+def test_input_scale_factor_is_configurable():
+    """
+        A scale given to the constructor is used as is, without asking the broker.
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        agent = _create_recording_agent(stack, FakeUinputDevice(), input_scale_factor=1.25)
+
+        testbase.assert_equal(agent.input_scale_factor, 1.25)
+
+    return
+
+
+def test_input_scale_factor_defaults_to_the_broker_output_scale():
+    """
+        Without a configured scale the primary output's scale reported by the
+        Automation Broker is used.
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        device = FakeUinputDevice()
+        enter_fake_wayland_session(stack, device)
+        stack.enter_context(patch.object(agentmodule, "BrokerClient", _OutputsBrokerClient))
+        agent = WaylandGnomeWindowManagerAgent()
+        stack.callback(agent.close)
+
+        testbase.assert_equal(agent.input_scale_factor, 2.0)
+
+    return
+
+
+def test_input_scale_factor_falls_back_without_a_broker_answer():
+    """
+        When the broker cannot report an output scale the fallback scale is used.
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        device = FakeUinputDevice()
+        enter_fake_wayland_session(stack, device)
+        stack.enter_context(patch.object(agentmodule, "BrokerClient", _FailingBrokerClient))
+        agent = WaylandGnomeWindowManagerAgent()
+        stack.callback(agent.close)
+
+        testbase.assert_equal(agent.input_scale_factor, agentmodule.FALLBACK_INPUT_SCALE_FACTOR)
+
+    return
+
+
+def test_click_failure_is_reported_before_the_button_is_pressed():
+    """
+        A uinput write that fails surfaces as ``InteractionError`` chained to the
+        OS error, and a failed move aborts the click before the button is pressed
+        (MYT-528).
+    """
+    _require_posix_open_flags()
+
+    with ExitStack() as stack:
+        agent = _create_recording_agent(stack, FakeUinputDevice(), input_scale_factor=0.5)
+        failure = OSError(19, "No such device")
+        attempted = []
+
+        def broken(ev_type: int, code: int, value: int) -> None:
+            attempted.append((ev_type, code, value))
+            raise failure
+
+        agent._emit = broken
+
+        raised = None
+        try:
+            agent.click(10, 10)
+        except InteractionError as xcpt:
+            raised = xcpt
+
+        testbase.assert_true(raised is not None, "InteractionError raised")
+        testbase.assert_true(raised.__cause__ is failure, "the OS error is chained")
+        testbase.assert_false((EV_KEY, 0x110, 1) in attempted, "the button was never pressed")
 
     return

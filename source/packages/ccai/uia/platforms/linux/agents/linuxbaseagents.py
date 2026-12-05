@@ -2,6 +2,32 @@
 from abc import ABC, abstractmethod
 from typing import Any, List
 
+# The characters that carry meaning in the :meth:`WindowManagerAgent.send_keys` grammar: the modifiers
+# ('%' Alt, '^' Control, '+' Shift) and the opening brace of a '{TOKEN}'.  A closing brace outside a token
+# is already typed literally.
+SEND_KEYS_SPECIAL_CHARACTERS = ('%', '^', '+', '{')
+
+
+def escape_send_keys(text: str) -> str:
+    """
+        Escapes literal text for :meth:`WindowManagerAgent.send_keys`, so every character of ``text`` is typed
+        as itself instead of being read as a modifier or a '{TOKEN}'.
+
+        :param text: The literal text to type.
+
+        :returns: The text with each special character wrapped in braces ('+' becomes '{+}', '{' becomes '{{}').
+    """
+    escaped_parts = []
+    for char in text:
+        if char in SEND_KEYS_SPECIAL_CHARACTERS:
+            escaped_parts.append("{" + char + "}")
+        else:
+            escaped_parts.append(char)
+
+    rtnval = "".join(escaped_parts)
+    return rtnval
+
+
 class AccessibilityAgent(ABC):
     """
     Abstract base class for interacting with the Accessibility layer (e.g., AT-SPI).

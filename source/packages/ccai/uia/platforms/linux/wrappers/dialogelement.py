@@ -1,5 +1,7 @@
 from ccai.uia.platforms.base import UIDialog, UIModalDialog, UISaveDialog, UISaveAsDialog, UIOpenDialog, UIModalDialogFileAlreadyExists
 from ccai.uia.platforms.linux.wrappers.uiawindow import LinuxWindow
+from ccai.uia.platforms.linux.agents.linuxbaseagents import escape_send_keys
+from ccai.uia.exceptions import InteractionError
 import time
 import os
 
@@ -36,11 +38,11 @@ class LinuxSaveDialog(LinuxModalDialog, UISaveDialog):
         if filename_input:
             filename_input.click()
             time.sleep(0.5)
-            # Use X11 key typing via the element (which delegates to WM agent)
-            filename_input.type_keys(abs_path)
+            # Use X11 key typing via the element (which delegates to WM agent); the path is typed literally.
+            filename_input.set_text(abs_path)
         else:
             # Fallback: type directly into dialog assuming focus is there
-            self.type_keys(abs_path)
+            self.type_keys(escape_send_keys(abs_path), require_focus=False)
             
     def save(self) -> None:
         """
@@ -56,7 +58,7 @@ class LinuxSaveDialog(LinuxModalDialog, UISaveDialog):
             save_button.click()
         else:
             # Fallback: press Enter
-            self.type_keys("\n")
+            self.type_keys("\n", require_focus=False)
 
 class LinuxSaveAsDialog(LinuxSaveDialog, UISaveAsDialog):
     """
@@ -82,9 +84,10 @@ class LinuxOpenDialog(LinuxModalDialog, UIOpenDialog):
         if filename_input:
             filename_input.click()
             time.sleep(0.5)
-            filename_input.type_keys(abs_path)
+            # The path is typed literally ('+', '%', '^', '{' are not read as modifiers or named keys).
+            filename_input.set_text(abs_path)
         else:
-            self.type_keys(abs_path)
+            self.type_keys(escape_send_keys(abs_path), require_focus=False)
         
     def open(self) -> None:
         """
@@ -97,7 +100,7 @@ class LinuxOpenDialog(LinuxModalDialog, UIOpenDialog):
         if open_button:
             open_button.click()
         else:
-            self.type_keys("\n")
+            self.type_keys("\n", require_focus=False)
 
 class LinuxModalDialogFileAlreadyExists(LinuxModalDialog, UIModalDialogFileAlreadyExists):
     """
@@ -106,10 +109,17 @@ class LinuxModalDialogFileAlreadyExists(LinuxModalDialog, UIModalDialogFileAlrea
     def confirm_overwrite(self) -> None:
         """
         Clicks Yes or Replace to confirm overwrite.
+
+        :raises: InteractionError when the dialog has neither a 'Yes' nor a 'Replace' button.
         """
         yes_btn = self.find_descendant(name="Yes")
         if not yes_btn:
              yes_btn = self.find_descendant(name="Replace")
-        
-        if yes_btn:
-            yes_btn.click()
+
+        if not yes_btn:
+            errmsg = "Unable to confirm the overwrite in {!r}: no 'Yes' or 'Replace' button was found.".format(
+                self.name)
+            raise InteractionError(errmsg)
+
+        yes_btn.click()
+        return
